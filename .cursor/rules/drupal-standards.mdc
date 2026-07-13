@@ -1,0 +1,544 @@
+---
+description: >
+  Drupal 9 coding standards, code quality, and refactoring skill. Triggers on:
+  "review this file", "refactor this", "check coding standards", "optimise this code",
+  "fix phpcs errors", "check drupal standards", "improve this module", "review my php",
+  "check for DI issues", "fix dependency injection", "clean up this code",
+  "are there any code issues", "review before commit".
+  Covers: PHPCS Drupal standard violations, dependency injection, repetitive/duplicate
+  code, performance optimisation, Drupal 9 best practices, hook organisation,
+  service container usage, caching, database queries, and security hardening.
+  Always use this skill when the user asks for a PHP or Drupal code review.
+globs:
+alwaysApply: false
+---
+
+# Drupal 10 — Coding Standards, DI & Optimisation Skill
+
+## Stack
+- **CMS**: Drupal 10
+- **Standard**: Drupal + DrupalPractice (PHPCS)
+- **Trigger**: On explicit review/refactor/standards requests
+- **Integration**: Works alongside the Git Skill — runs before commit review if both skills active
+
+---
+
+## PHPCS SETUP (run once, first time only)
+
+If the user hasn't set up PHPCS yet, walk them through this before any scan:
+
+```bash
+# Step 1 — Install PHPCS globally via Composer
+composer global require squizlabs/php_codesniffer
+
+# Step 2 — Install Drupal coding standards
+composer global require drupal/coder
+
+# Step 3 — Register the Drupal standard with PHPCS
+phpcs --config-set installed_paths ~/.composer/vendor/drupal/coder/coder_sniffer
+
+# Step 4 — Verify it's registered
+phpcs -i
+# Should output: ...Drupal, DrupalPractice...
+
+# Step 5 — Optional: install phpcbf (auto-fixer, comes with phpcs)
+# Already included — run phpcbf to auto-fix what it can
+```
+
+Confirm setup works:
+```bash
+phpcs --standard=Drupal --version
+```
+
+---
+
+## FLOW — Full Code Review & Refactor
+
+When triggered, run ALL sections below in order. Report findings grouped by severity:
+`[CRITICAL]` → must fix | `[WARNING]` → should fix | `[SUGGESTION]` → recommended improvement
+
+---
+
+### SECTION 1 — PHPCS Scan (Automated)
+
+Run against the target file or directory:
+
+```bash
+# Single file
+phpcs --standard=Drupal,DrupalPractice --extensions=php,module,inc,install,theme --colors path/to/file.php
+
+# Entire custom module
+phpcs --standard=Drupal,DrupalPractice --extensions=php,module,inc,install,theme web/modules/custom/MODULE_NAME/
+
+# Auto-fix what's fixable (safe — only formatting, not logic)
+phpcbf --standard=Drupal,DrupalPractice --extensions=php,module,inc,install,theme path/to/file.php
+```
+
+Present PHPCS output cleanly:
+```
+🔍 PHPCS Results — ppa_module/ppa_module.module
+================================================
+ERROR   L12  — Missing file doc comment (Drupal.Commenting.FileComment)
+ERROR   L34  — Concatenation spacing (Drupal.Strings.ConcatenationSpacing)
+WARNING L67  — Line exceeds 80 characters (Generic.Files.LineLength)
+WARNING L89  — Missing @param doc comment (Drupal.Commenting.FunctionComment)
+
+Auto-fixable: 3 of 5 issues (run phpcbf to fix)
+```
+
+Then ask:
+> "Run `phpcbf` to auto-fix the 3 formatting issues now? (yes / no)"
+
+---
+
+### SECTION 2 — Dependency Injection Audit
+
+Scan for these **anti-patterns** and suggest DI replacements:
+
+#### 2a. Static service calls (most common Drupal anti-pattern)
+
+| ❌ Anti-pattern | ✅ DI replacement |
+|---|---|
+| `\Drupal::service('module_name.service')` | Inject via constructor |
+| `\Drupal::currentUser()` | Inject `AccountProxyInterface` |
+| `\Drupal::entityTypeManager()` | Inject `EntityTypeManagerInterface` |
+| `\Drupal::database()` | Inject `Connection` |
+| `\Drupal::config('...')` | Inject `ConfigFactoryInterface` |
+| `\Drupal::state()` | Inject `StateInterface` |
+| `\Drupal::logger('channel')` | Inject `LoggerChannelFactoryInterface` |
+| `\Drupal::messenger()` | Inject `MessengerInterface` |
+| `\Drupal::cache()` | Inject `CacheBackendInterface` |
+| `\Drupal::request()` | Inject `RequestStack` |
+| `\Drupal::languageManager()` | Inject `LanguageManagerInterface` |
+| `\Drupal::moduleHandler()` | Inject `ModuleHandlerInterface` |
+| `\Drupal::urlGenerator()` | Inject `UrlGeneratorInterface` |
+| `\Drupal::translation()` | Inject `TranslationInterface` |
+
+#### 2b. Show the before/after refactor
+
+**Before:**
+```php
+class PpaService {
+  public function getNodes() {
+    $db = \Drupal::database();
+    $user = \Drupal::currentUser();
+    $config = \Drupal::config('ppa.settings');
+    // ...
+  }
+}
+```
+
+**After:**
+```php
+use Drupal\Core\Database\Connection;
+use Drupal\Core\Session\AccountProxyInterface;
+use Drupal\Core\Config\ConfigFactoryInterface;
+use Symfony\Component\DependencyInjection\ContainerInterface;
+
+class PpaService {
+
+  public function __construct(
+    protected Connection $database,
+    protected AccountProxyInterface $currentUser,
+    protected ConfigFactoryInterface $configFactory,
+  ) {}
+
+  public static function create(ContainerInterface $container): static {
+    return new static(
+      $container->get('database'),
+      $container->get('current_user'),
+      $container->get('config.factory'),
+    );
+  }
+
+  public function getNodes(): void {
+    $config = $this->configFactory->get('ppa.settings');
+    $uid = $this->currentUser->id();
+    // ...
+  }
+
+}
+```
+
+#### 2c. Check module.services.yml
+
+If the class has a `.services.yml` entry, verify it lists all constructor arguments:
+
+```yaml
+# ppa_module.services.yml
+services:
+  ppa_module.my_service:
+    class: Drupal\ppa_module\MyService
+    arguments:
+      - '@database'
+      - '@current_user'
+      - '@config.factory'
+```
+
+Flag if arguments list is missing or out of sync with the constructor.
+
+#### 2d. Forms — use `create()` not `\Drupal::` inside FormBase
+
+```php
+// ❌ Wrong
+class PpaForm extends FormBase {
+  public function buildForm(array $form, FormStateInterface $form_state) {
+    $storage = \Drupal::entityTypeManager()->getStorage('node');
+  }
+}
+
+// ✅ Correct — extend FormBase and use create()
+class PpaForm extends FormBase {
+
+  public function __construct(
+    protected EntityTypeManagerInterface $entityTypeManager,
+  ) {}
+
+  public static function create(ContainerInterface $container): static {
+    return new static($container->get('entity_type.manager'));
+  }
+
+}
+```
+
+---
+
+### SECTION 3 — Repetitive Code Detection
+
+#### 3a. Duplicate query patterns
+
+Flag when the same `db->select()` / `db->query()` block appears more than once. Suggest extracting to a private method or service method:
+
+```php
+// ❌ Repeated in 3 places
+$result = $this->database->select('node_field_data', 'n')
+  ->fields('n', ['nid', 'title'])
+  ->condition('status', 1)
+  ->execute()->fetchAll();
+
+// ✅ Extract once
+private function getPublishedNodes(): array {
+  return $this->database->select('node_field_data', 'n')
+    ->fields('n', ['nid', 'title'])
+    ->condition('status', 1)
+    ->execute()->fetchAll();
+}
+```
+
+#### 3b. Duplicate entity load patterns
+
+```php
+// ❌ Repeated
+$node = \Drupal::entityTypeManager()->getStorage('node')->load($nid);
+
+// ✅ Use injected service once
+$node = $this->entityTypeManager->getStorage('node')->load($nid);
+```
+
+#### 3c. Repeated config reads
+
+```php
+// ❌ Loading same config repeatedly in a loop
+foreach ($items as $item) {
+  $limit = \Drupal::config('ppa.settings')->get('limit');
+}
+
+// ✅ Load once before loop
+$limit = $this->configFactory->get('ppa.settings')->get('limit');
+foreach ($items as $item) { ... }
+```
+
+#### 3d. Repeated `t()` strings
+
+Flag identical translatable strings defined in multiple places. Suggest a shared constant or centralised string method.
+
+---
+
+### SECTION 4 — Performance Optimisation
+
+#### 4a. N+1 query detection
+
+```php
+// ❌ N+1 — loads entity inside loop
+foreach ($nids as $nid) {
+  $node = $this->entityTypeManager->getStorage('node')->load($nid);
+  // process...
+}
+
+// ✅ Bulk load
+$nodes = $this->entityTypeManager->getStorage('node')->loadMultiple($nids);
+foreach ($nodes as $node) { ... }
+```
+
+#### 4b. Missing cache on expensive operations
+
+Flag any method that:
+- Runs a database query
+- Calls an external API
+- Builds a large render array
+...and has **no cache layer**.
+
+Suggest appropriate cache bin:
+
+```php
+// ✅ Cache pattern
+$cid = 'ppa_module:my_data:' . $this->currentUser->id();
+$cache = $this->cache->get($cid);
+
+if (!$cache) {
+  $data = $this->buildExpensiveData();
+  $this->cache->set($cid, $data, Cache::PERMANENT, ['node_list', 'user:' . $uid]);
+}
+else {
+  $data = $cache->data;
+}
+```
+
+Suggest correct cache bin per use:
+| Data type | Cache bin |
+|---|---|
+| Rendered output | `render` |
+| Config/settings | `config` |
+| Entity data | `entity` |
+| Custom data | `default` |
+| Per-user data | `default` with uid in cid |
+
+#### 4c. Raw SQL instead of entity API
+
+```php
+// ❌ Raw SQL bypasses entity cache, access checks, hooks
+$result = $this->database->query("SELECT * FROM {node} WHERE status = 1");
+
+// ✅ EntityQuery — respects access, fires hooks, uses entity cache
+$query = $this->entityTypeManager->getStorage('node')->getQuery()
+  ->accessCheck(TRUE)
+  ->condition('status', 1)
+  ->execute();
+$nodes = $this->entityTypeManager->getStorage('node')->loadMultiple($query);
+```
+
+Flag raw SQL on entity tables (`node`, `user`, `taxonomy_term`, etc.) as `[CRITICAL]`.
+
+#### 4d. Missing `accessCheck()` on entity queries
+
+In Drupal 9, all `getQuery()` calls must explicitly set `->accessCheck(TRUE)` or `->accessCheck(FALSE)`. Flag any that are missing as `[CRITICAL]`.
+
+#### 4e. Hook implementations that could be services
+
+```php
+// ❌ Heavy logic inside hook directly in .module file
+function ppa_module_node_presave(NodeInterface $node) {
+  // 80 lines of logic
+}
+
+// ✅ Delegate to a service
+function ppa_module_node_presave(NodeInterface $node) {
+  \Drupal::service('ppa_module.node_handler')->preSave($node);
+}
+```
+
+Flag `.module` files with hook functions longer than 20 lines. Suggest extracting to a service or EventSubscriber.
+
+---
+
+### SECTION 5 — Drupal 9 Best Practices
+
+#### 5a. Deprecated APIs (Drupal 9 → 10 path)
+
+Flag usage of deprecated functions — these will break on D10 upgrade:
+
+| ❌ Deprecated | ✅ Replacement |
+|---|---|
+| `node_load($nid)` | `\Drupal::entityTypeManager()->getStorage('node')->load($nid)` |
+| `user_load($uid)` | `\Drupal::entityTypeManager()->getStorage('user')->load($uid)` |
+| `file_create_url($uri)` | `\Drupal::service('file_url_generator')->generateAbsoluteString($uri)` |
+| `drupal_get_path('module', 'name')` | `\Drupal::service('extension.list.module')->getPath('name')` |
+| `drupal_set_message()` | `\Drupal::messenger()->addMessage()` |
+| `db_query()` / `db_select()` | `\Drupal::database()->query()` / `->select()` |
+| `format_date()` | `\Drupal::service('date.formatter')->format()` |
+| `entity_load()` | Entity storage via `entityTypeManager` |
+| `watchdog()` | `\Drupal::logger('channel')->notice()` |
+| `l()` / `url()` (procedural) | `Link::fromTextAndUrl()` / `Url::fromRoute()` |
+| `REQUEST_TIME` | `\Drupal::time()->getRequestTime()` |
+
+Flag all of these as `[CRITICAL]` with the exact replacement.
+
+#### 5b. String translation
+
+```php
+// ❌ Raw string — not translatable
+$message = 'Item saved successfully.';
+
+// ❌ Wrong — concatenating inside t()
+$message = t('Hello ' . $name);
+
+// ✅ Correct — placeholder
+$message = t('Hello @name', ['@name' => $name]);
+
+// Placeholders:
+// @variable — escaped plain text
+// %variable — escaped + themed (italic)
+// :variable — URL (escaped for href)
+```
+
+#### 5c. Security — output sanitisation
+
+```php
+// ❌ XSS risk — raw variable in render array
+$build['content']['#markup'] = $user_input;
+
+// ✅ Escape user input
+$build['content']['#markup'] = Html::escape($user_input);
+// OR use #plain_text for plain strings
+$build['content']['#plain_text'] = $user_input;
+```
+
+Flag any `#markup` that receives unescaped variables as `[CRITICAL]`.
+
+#### 5d. Hook naming conventions
+
+All hooks must follow: `MODULENAME_hookname()`
+
+```php
+// ❌ Wrong module name prefix
+function my_custom_node_presave() {}
+
+// ✅ Must match the .module filename exactly
+// If module is ppa_content.module:
+function ppa_content_node_presave(NodeInterface $node) {}
+```
+
+#### 5e. File and class doc comments
+
+Every `.php` file must have:
+```php
+<?php
+
+/**
+ * @file
+ * One-line description of what this file does.
+ */
+```
+
+Every class must have a doc block:
+```php
+/**
+ * Provides node processing for PPA content workflow.
+ */
+class PpaNodeHandler {
+```
+
+Every public method must have a doc block with `@param`, `@return`:
+```php
+/**
+ * Loads published nodes by type.
+ *
+ * @param string $type
+ *   The node bundle machine name.
+ *
+ * @return \Drupal\node\NodeInterface[]
+ *   Array of loaded node objects.
+ */
+public function loadByType(string $type): array {
+```
+
+---
+
+### SECTION 6 — Code Organisation
+
+#### 6a. Namespace and use statements
+
+```php
+// ❌ Full class paths inline
+$node = new \Drupal\node\Entity\Node();
+$url = \Drupal\Core\Url::fromRoute('entity.node.canonical', ['node' => $nid]);
+
+// ✅ Declared at top, used short
+use Drupal\node\Entity\Node;
+use Drupal\Core\Url;
+
+$node = new Node();
+$url = Url::fromRoute('entity.node.canonical', ['node' => $nid]);
+```
+
+#### 6b. Services file completeness check
+
+When reviewing a module, verify these files exist and are consistent:
+- `MODULE.info.yml` — correct `core_version_requirement: ^9`
+- `MODULE.services.yml` — all custom services declared
+- `MODULE.routing.yml` — all routes have correct `_permission` or `_access` key
+- `MODULE.permissions.yml` — all permissions used in routing are declared
+- `MODULE.libraries.yml` — all attached libraries declared
+
+Flag any missing dependency or mismatch.
+
+---
+
+### SECTION 7 — Output Format
+
+Always present findings in this structure:
+
+```
+═══════════════════════════════════════════════════
+ Drupal 9 Code Review — ppa_module/src/PpaService.php
+═══════════════════════════════════════════════════
+
+📛 CRITICAL (must fix)
+  L12  — \Drupal::database() static call — inject Connection via constructor
+  L45  — Raw SQL on {node} table — use EntityQuery instead
+  L78  — Missing ->accessCheck() on entity query
+  L91  — #markup receiving unescaped $user_input — use Html::escape()
+
+⚠️  WARNING (should fix)
+  L23  — drupal_get_path() deprecated — use extension.list.module service
+  L56  — N+1 query inside foreach — use loadMultiple() instead
+  L102 — Hook ppa_module_node_presave() is 45 lines — extract to service
+
+💡 SUGGESTIONS (recommended)
+  L8   — Missing @file doc comment
+  L34  — Config loaded inside loop — move outside for performance
+  L67  — Repeated db->select() block (also at L89) — extract to private method
+
+✅ PHPCS Auto-fixable: 4 issues (run phpcbf to resolve formatting)
+
+───────────────────────────────────────────────────
+Show refactored code for any section? (all / critical only / specific line)
+```
+
+Wait for user response before generating refactored code blocks.
+When asked for refactored code, always show **before** and **after** side by side with explanation.
+
+---
+
+## INTEGRATION WITH GIT SKILL
+
+When the Git Skill runs a commit review and detects `.php`, `.module`, `.install`, or `.theme` files in the diff, it should automatically invoke this skill's **PHPCS Scan** (Section 1) and **Critical checks only** (Sections 2–5, CRITICAL severity) before proposing a commit message.
+
+To trigger combined review before commit, user can say:
+> "review and commit" — runs full Drupal standards check + commit flow
+
+---
+
+## QUICK REFERENCE — PHPCS COMMANDS
+
+```bash
+# Review a single file
+phpcs --standard=Drupal,DrupalPractice path/to/file.php
+
+# Review entire custom module
+phpcs --standard=Drupal,DrupalPractice web/modules/custom/ppa_*/
+
+# Auto-fix formatting issues
+phpcbf --standard=Drupal,DrupalPractice path/to/file.php
+
+# Show sniff codes (useful for ignoring specific rules)
+phpcs --standard=Drupal --report=source path/to/file.php
+
+# Ignore a specific line
+// phpcs:ignore Drupal.Commenting.FunctionComment.Missing
+
+# Ignore a block
+// phpcs:disable Drupal.Commenting.FileComment
+...
+// phpcs:enable Drupal.Commenting.FileComment
+```
