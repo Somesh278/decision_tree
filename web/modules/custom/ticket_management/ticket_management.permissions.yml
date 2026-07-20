@@ -1,0 +1,20 @@
+view tickets:
+  title: 'View tickets'
+  description: 'View ticket listings, details, and comments.'
+
+create tickets:
+  title: 'Create tickets'
+  description: 'Create new support tickets.'
+
+edit ticket fields:
+  title: 'Edit ticket fields'
+  description: 'Edit ticket title, description, priority, and assignee when not edit-locked.'
+
+transition ticket status:
+  title: 'Transition ticket status'
+  description: 'Change ticket status along a valid transition when assigned as the ticket assignee.'
+
+administer tickets:
+  title: 'Administer tickets'
+  description: 'Transition status on any ticket, including unassigned tickets.'
+  restrict access: true
